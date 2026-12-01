@@ -1,0 +1,452 @@
+# Amazon Data Firehose（AWS WAFログ配信）詳細設計
+
+## 1. 基本設計からの引継ぎ
+
+Amazon Data Firehose（以下、Firehose）の詳細設計は、「4.4 監査・ログ 基本設計書」及びリソース一覧・WBSに記載された以下の方針に基づく。
+
+| 出典 | 基本設計・WBSの記載内容 | 詳細設計への反映 |
+|---|---|---|
+| 1.3 前提・制約（監査・アクセスログの取得） | AIエージェント基盤で必要となるアクセスログ及びセキュリティログを取得し、S3へ保管する | AWS WAFログはFirehoseを経由して環境別WAFログ用S3バケットへ配信する |
+| 4.1 ログ管理の全体方針 | 既存のデータ利活用基盤のログ管理方式を基本とし、既存設定を利用可能な場合は継続利用する | 本番環境及びMVP環境の既存REGIONAL Web ACL向けFirehoseは、実機設定を確認したうえで継続利用する |
+| 5.1 レイヤー別の取得ログ一覧 | WAFログを取得し、ログ保管用S3へ保存する | WAFログは対象Web ACLと同一アカウント・同一リージョンのFirehoseへ配信する。基本設計ではREGIONAL/CLOUDFRONTのScope別構築までは規定していない |
+| MVP・開発・本番リソース一覧 | WAF、Kinesis Data Firehose、ログ保管用S3を構築対象として整理する | 実機調査に基づき、開発REGIONALを新規構築し、本番・MVPのREGIONALは既存利用とする。CloudFront Scopeは実在するMVPのみ構築対象とする |
+| WBS「既存Delivery Stream・流用可否確認」 | 既存Firehoseの有無及び設定内容を確認する | `ap-northeast-1` と `us-east-1` を調査する。`us-east-1` の新規構築は、CloudFront Distribution及びGlobal Web ACLが実在するMVPだけを対象とする |
+
+> **対象ログの区分：** 本書が対象とするのは **AWS WAFログ** である。CloudFront標準アクセスログは基本設計どおり別経路でS3へ配信し、本書のFirehose設計には含めない。
+
+AWS WAFからFirehoseへログを送信する場合、以下のAWS仕様を設計条件とする。
+
+- Firehoseは、ログ取得対象Web ACLと同一AWSアカウントに作成する。
+- REGIONAL Web ACL用FirehoseはWeb ACLと同一リージョンに作成する。
+- CloudFront用Web ACLのFirehoseは `us-east-1` に作成する。
+- Delivery Stream名は `aws-waf-logs-` で開始する。
+- Delivery Streamの入力方式は `DirectPut` とする。
+- WAF Logging有効化時に、AWS WAFのサービスリンクロール `AWSServiceRoleForWAFV2Logging` を使用する。
+
+設計根拠：
+
+- [AWS WAFログをAmazon Data Firehoseへ送信する](https://docs.aws.amazon.com/waf/latest/developerguide/logging-kinesis.html)
+- [FirehoseからAmazon S3へのアクセス制御](https://docs.aws.amazon.com/firehose/latest/dev/controlling-access.html)
+- [FirehoseのCloudWatch Logs監視](https://docs.aws.amazon.com/firehose/latest/dev/monitoring-with-cloudwatch-logs.html)
+
+## 2. 調査・設計対象環境
+
+| 環境 | AWSアカウント | 用途 | 本書での扱い |
+|---|---:|---|---|
+| 本番環境 | `182066453934` | 正式基盤 | 既存REGIONAL経路を継続利用し、新規構築は行わない |
+| 開発環境 | `035611741483` | 正式基盤の開発環境 | REGIONAL WAFログ経路を新規構築する |
+| MVP環境 | `049145893238` | MVP基盤 | 既存REGIONAL経路を継続利用し、実在するCloudFront用Web ACLのログ経路を新規構築する |
+
+対象リージョンは次のとおりとする。
+
+| 環境・Web ACL Scope | Firehose配置リージョン | 設計対象 |
+|---|---|---|
+| 本番・`REGIONAL` | `ap-northeast-1` | 既存利用 |
+| 開発・`REGIONAL` | `ap-northeast-1` | 新規構築 |
+| MVP・`REGIONAL` | `ap-northeast-1` | 既存利用 |
+| MVP・`CLOUDFRONT` | `us-east-1` | 新規構築 |
+
+CloudFront標準アクセスログは基本設計どおりS3へ直接配信し、本書のFirehose構築対象には含めない。
+
+## 3. 環境別の実機調査結果
+
+### 3.1 リソース存在状況及び流用判定
+
+| 項目 | 本番環境 | 開発環境 | MVP環境 | 判定 |
+|---|---|---|---|---|
+| CloudFront Distribution | なし | なし | `E31NDUOLHXYDIB` | MVPのみ既存あり |
+| CLOUDFRONT Web ACL | なし | なし | `datautl-prd-gyoumu014-webacl-001` | MVPのみ既存あり |
+| CLOUDFRONT WAF Logging | 対象外 | 対象外 | なし | 実在するMVPのGlobal Web ACLだけを新規設定対象とする |
+| `us-east-1` Firehose | 対象外 | 対象外 | なし | MVP CloudFront WAFログ用だけを新規構築する |
+| REGIONAL Web ACL | `datautl-prd-gdp-webacl-001` | なし | `datautl-prd-gyoumu014-webacl-001`、`002` | 開発は新規構築。MVPの `002` は利用先確認が必要 |
+| REGIONAL WAF Logging | `001` に設定済み | なし | `001` に設定済み、`002` は未設定 | 本番・MVP `001` は継続利用。MVP `002` は対象判定後に設定する |
+| `ap-northeast-1` Firehose | 1件、稼働中 | なし | 1件、稼働中 | 本番・MVPは流用可、開発は新規構築 |
+| WAFログ用S3 | あり | なし | あり | 本番・MVPは流用。開発はS3詳細設計に基づき新規構築 |
+
+### 3.2 REGIONAL Web ACL向けFirehose設定比較
+
+| 項目 | 本番環境（既存） | 開発環境（新規設計値） | MVP環境（既存） | 差分・判定 |
+|---|---|---|---|---|
+| Delivery Stream名 | `aws-waf-logs-prd-gdp-data-firehose-001` | `aws-waf-logs-dev-gdp-data-firehose-001` | `aws-waf-logs-datautl-prd-gyoumu014-kinesisfirehose-001` | 環境別命名 |
+| リージョン | `ap-northeast-1` | `ap-northeast-1` | `ap-northeast-1` | なし |
+| ステータス | `ACTIVE` | 構築後 `ACTIVE` | `ACTIVE` | 既存は正常 |
+| 入力方式 | `DirectPut` | `DirectPut` | `DirectPut` | なし |
+| Delivery Stream暗号化 | 有効（カスタマーマネージドKMSキー） | 有効（`AWS_OWNED_CMK`） | 無効 | 既存経路は変更せず、新規StreamはAWS所有キーを使用する |
+| 配信先S3 | `datautl-prd-gdp-apne1-s3-bucket-waflog` | `datautl-dev-gdp-apne1-s3-bucket-waflog` | `datautl-prd-gyoumu014-apne1-s3-bucket-waflog` | 環境別バケット |
+| S3 Prefix | 空文字 | 空文字 | 空文字 | 既存方式に統一 |
+| Error Output Prefix | 空文字 | 空文字 | 空文字 | 既存方式に統一 |
+| Buffer Size | `5 MiB` | `5 MiB` | `5 MiB` | なし |
+| Buffer Interval | `300秒` | `300秒` | `300秒` | なし |
+| 圧縮形式 | `UNCOMPRESSED` | `UNCOMPRESSED` | `UNCOMPRESSED` | 既存ログ形式を継続 |
+| S3宛先暗号化 | Firehose側の明示指定なし。S3既定暗号化でSSE-KMS | KMSキーを明示指定しSSE-KMS | KMSキーを明示指定しSSE-KMS | 新規構築は明示指定する |
+| レコード変換 | 無効 | 無効 | 無効 | なし |
+| データ形式変換 | 無効 | 無効 | 無効 | なし |
+| S3 Backup | 無効 | 無効 | 無効 | なし |
+| CloudWatchエラーログ | 有効 | 有効 | 無効 | 新規構築は有効。MVP既存経路は変更しない |
+| WAF Logging Filter | なし | なし | なし | 全WAFログを対象とする |
+| Redacted Fields | なし | なし | なし | 基本設計に指定がないため設定しない |
+
+### 3.3 既存REGIONAL経路の関連付け
+
+| 環境 | Web ACL ARN | Delivery Stream ARN | 状態 |
+|---|---|---|---|
+| 本番 | `arn:aws:wafv2:ap-northeast-1:182066453934:regional/webacl/datautl-prd-gdp-webacl-001/1a66f1eb-fc18-47d7-a587-e6239b2d89fc` | `arn:aws:firehose:ap-northeast-1:182066453934:deliverystream/aws-waf-logs-prd-gdp-data-firehose-001` | 設定済み、継続利用 |
+| MVP | `arn:aws:wafv2:ap-northeast-1:049145893238:regional/webacl/datautl-prd-gyoumu014-webacl-001/2eb53505-89ea-4905-93f3-d4bebae6361e` | `arn:aws:firehose:ap-northeast-1:049145893238:deliverystream/aws-waf-logs-datautl-prd-gyoumu014-kinesisfirehose-001` | 設定済み、継続利用 |
+| MVP | `arn:aws:wafv2:ap-northeast-1:049145893238:regional/webacl/datautl-prd-gyoumu014-webacl-002/9190d831-1058-476d-82dd-dfa6bcbad077` | 未設定 | 関連付け先リソースと本基盤での利用有無を確認する |
+
+### 3.4 IAM及び暗号化に関する調査結果
+
+| 環境 | Firehose IAM Role | 調査結果 | 判定 |
+|---|---|---|---|
+| 本番 | `KinesisFirehoseServiceRole-aws-waf--ap-northeast-1-1770084372692` | S3及びCloudWatch Logs権限は設定済み。既存マネージドポリシー内に `%FIREHOSE_POLICY_TEMPLATE_PLACEHOLDER%` が残存し、実KMSキーARNの明示許可が確認できない | 既存設定を新規環境へコピーしない。実配信及びKMS Key Policyを確認し、権限不足時のみ是正する |
+| 開発 | なし | Firehose用Role未作成 | 最小権限Roleを新規作成する |
+| MVP | `datautl-prd-gyoumu014-iam-role-firehose-001` | 配信先S3及び実KMSキーに限定したインラインポリシーを設定済み | 既存REGIONAL経路で継続利用する |
+
+## 4. 構築パラメータ
+
+本章の値を構築時の設定値とする。基本設計と実機調査で根拠を確認できたリソースだけを構築対象とする。
+
+### 4.1 IaC入力値
+
+| 入力パラメータ名 | 取得元 | 使用箇所 |
+|---|---|---|
+| `DevRegionalWebAclArn` | 開発環境REGIONAL WAF StackのOutput | 開発REGIONAL WAF Logging Configuration |
+| `DevWaflogKmsKeyArn` | 開発環境WAFログ用S3/KMS StackのOutput | 開発REGIONAL FirehoseのS3宛先暗号化 |
+
+### 4.2 新規構築リソース一覧
+
+| 環境 | リージョン | AWSリソース | リソース名 |
+|---|---|---|---|
+| 開発 | Global | AWS WAF Service-linked Role | `AWSServiceRoleForWAFV2Logging`（未作成時のみAWS WAFが作成） |
+| 開発 | Global | IAM Role | `datautl-dev-gdp-iam-role-firehose-001` |
+| 開発 | Global | IAM Inline Policy | `datautl-dev-gdp-iam-policy-firehose-001` |
+| 開発 | `ap-northeast-1` | CloudWatch Logs Log Group | `/aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001` |
+| 開発 | `ap-northeast-1` | CloudWatch Logs Log Stream | `DestinationDelivery` |
+| 開発 | `ap-northeast-1` | Firehose Delivery Stream | `aws-waf-logs-dev-gdp-data-firehose-001` |
+| 開発 | `ap-northeast-1` | WAF Logging Configuration | `DevRegionalWebAclArn` に設定 |
+| MVP | Global | AWS WAF Service-linked Role | `AWSServiceRoleForWAFV2Logging`（既存確認、未作成時のみAWS WAFが作成） |
+| MVP | Global | IAM Role | `datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001` |
+| MVP | Global | IAM Inline Policy | `datautl-prd-gyoumu014-iam-policy-firehose-cloudfront-001` |
+| MVP | `us-east-1` | CloudWatch Logs Log Group | `/aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` |
+| MVP | `us-east-1` | CloudWatch Logs Log Stream | `DestinationDelivery` |
+| MVP | `us-east-1` | Firehose Delivery Stream | `aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` |
+| MVP | `us-east-1` | WAF Logging Configuration | 既存Global Web ACLに設定 |
+
+本番環境には新規構築リソースを追加しない。開発CloudFront用及び本番CloudFront用のFirehose、IAM Role、CloudWatch Logs、WAF Logging Configurationは構築対象外とする。
+
+### 4.3 開発環境 REGIONAL WAF用Firehose
+
+| CloudFormation / APIパラメータ | 設定値 |
+|---|---|
+| `DeliveryStreamName` | `aws-waf-logs-dev-gdp-data-firehose-001` |
+| `DeliveryStreamType` | `DirectPut` |
+| `Region` | `ap-northeast-1` |
+| `DeliveryStreamEncryptionConfigurationInput.KeyType` | `AWS_OWNED_CMK` |
+| `DeliveryStreamEncryptionConfigurationInput.KeyARN` | 設定しない |
+| `ExtendedS3DestinationConfiguration.RoleARN` | `arn:aws:iam::035611741483:role/datautl-dev-gdp-iam-role-firehose-001` |
+| `ExtendedS3DestinationConfiguration.BucketARN` | `arn:aws:s3:::datautl-dev-gdp-apne1-s3-bucket-waflog` |
+| `ExtendedS3DestinationConfiguration.Prefix` | `""` |
+| `ExtendedS3DestinationConfiguration.ErrorOutputPrefix` | `""` |
+| `BufferingHints.SizeInMBs` | `5` |
+| `BufferingHints.IntervalInSeconds` | `300` |
+| `CompressionFormat` | `UNCOMPRESSED` |
+| `EncryptionConfiguration.KMSEncryptionConfig.AWSKMSKeyARN` | `Ref DevWaflogKmsKeyArn` |
+| `CloudWatchLoggingOptions.Enabled` | `true` |
+| `CloudWatchLoggingOptions.LogGroupName` | `/aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001` |
+| `CloudWatchLoggingOptions.LogStreamName` | `DestinationDelivery` |
+| `ProcessingConfiguration.Enabled` | `false` |
+| `DynamicPartitioningConfiguration.Enabled` | `false` |
+| `DataFormatConversionConfiguration.Enabled` | `false` |
+| `S3BackupMode` | `Disabled` |
+| `RetryOptions.DurationInSeconds` | `300` |
+| `FileExtension` | `""` |
+| `CustomTimeZone` | `UTC` |
+
+### 4.4 MVP環境 CloudFront WAF用Firehose
+
+| CloudFormation / APIパラメータ | 設定値 |
+|---|---|
+| `DeliveryStreamName` | `aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` |
+| `DeliveryStreamType` | `DirectPut` |
+| `Region` | `us-east-1` |
+| `DeliveryStreamEncryptionConfigurationInput.KeyType` | `AWS_OWNED_CMK` |
+| `DeliveryStreamEncryptionConfigurationInput.KeyARN` | 設定しない |
+| `ExtendedS3DestinationConfiguration.RoleARN` | `arn:aws:iam::049145893238:role/datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001` |
+| `ExtendedS3DestinationConfiguration.BucketARN` | `arn:aws:s3:::datautl-prd-gyoumu014-apne1-s3-bucket-waflog` |
+| `ExtendedS3DestinationConfiguration.Prefix` | `""` |
+| `ExtendedS3DestinationConfiguration.ErrorOutputPrefix` | `""` |
+| `BufferingHints.SizeInMBs` | `5` |
+| `BufferingHints.IntervalInSeconds` | `300` |
+| `CompressionFormat` | `UNCOMPRESSED` |
+| `EncryptionConfiguration.KMSEncryptionConfig.AWSKMSKeyARN` | `arn:aws:kms:ap-northeast-1:049145893238:key/4dadadae-ad29-4a8c-8e06-6416b1ac9b10` |
+| `CloudWatchLoggingOptions.Enabled` | `true` |
+| `CloudWatchLoggingOptions.LogGroupName` | `/aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` |
+| `CloudWatchLoggingOptions.LogStreamName` | `DestinationDelivery` |
+| `ProcessingConfiguration.Enabled` | `false` |
+| `DynamicPartitioningConfiguration.Enabled` | `false` |
+| `DataFormatConversionConfiguration.Enabled` | `false` |
+| `S3BackupMode` | `Disabled` |
+| `RetryOptions.DurationInSeconds` | `300` |
+| `FileExtension` | `""` |
+| `CustomTimeZone` | `UTC` |
+
+MVPのDelivery Stream名はFirehoseの64文字上限を超えないようCloudFrontを `cf` と略記し、57文字とする。
+
+> **リージョンの考え方：** CloudFront用Web ACLのWAFログ受信先であるFirehoseと、その配送エラーログを記録するCloudWatch Logsは `us-east-1` に配置する。一方、最終保存先は既存の `ap-northeast-1` WAFログ用S3バケットを継続利用する。S3オブジェクト暗号化用KMS Keyは配信先S3バケットと同一リージョンである必要があるため、既存の `ap-northeast-1` KMS Keyを指定する。
+
+### 4.5 IAM Role及びInline Policy
+
+#### 4.5.1 IAM Role一覧
+
+| 環境・用途 | RoleName | Path | MaxSessionDuration | Inline PolicyName |
+|---|---|---|---:|---|
+| 開発REGIONAL | `datautl-dev-gdp-iam-role-firehose-001` | `/` | `3600` | `datautl-dev-gdp-iam-policy-firehose-001` |
+| MVP CloudFront | `datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001` | `/` | `3600` | `datautl-prd-gyoumu014-iam-policy-firehose-cloudfront-001` |
+
+全Roleの信頼ポリシーは次の固定値とする。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "firehose.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+```
+
+#### 4.5.2 Inline PolicyのResource値
+
+| PolicyName | S3 Bucket ARN | S3 Object ARN | S3暗号化用KMS Key ARN | CloudWatch Logs ARN |
+|---|---|---|---|---|
+| `datautl-dev-gdp-iam-policy-firehose-001` | `arn:aws:s3:::datautl-dev-gdp-apne1-s3-bucket-waflog` | `arn:aws:s3:::datautl-dev-gdp-apne1-s3-bucket-waflog/*` | `Ref DevWaflogKmsKeyArn` | `arn:aws:logs:ap-northeast-1:035611741483:log-group:/aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001:log-stream:DestinationDelivery` |
+| `datautl-prd-gyoumu014-iam-policy-firehose-cloudfront-001` | `arn:aws:s3:::datautl-prd-gyoumu014-apne1-s3-bucket-waflog` | `arn:aws:s3:::datautl-prd-gyoumu014-apne1-s3-bucket-waflog/*` | `arn:aws:kms:ap-northeast-1:049145893238:key/4dadadae-ad29-4a8c-8e06-6416b1ac9b10` | `arn:aws:logs:us-east-1:049145893238:log-group:/aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001:log-stream:DestinationDelivery` |
+
+| Statement | Effect | Action | Condition |
+|---|---|---|---|
+| S3 Bucket | `Allow` | `s3:GetBucketLocation`、`s3:ListBucket`、`s3:ListBucketMultipartUploads` | なし |
+| S3 Object | `Allow` | `s3:AbortMultipartUpload`、`s3:GetObject`、`s3:PutObject` | なし |
+| S3 KMS | `Allow` | `kms:GenerateDataKey`、`kms:Decrypt` | `kms:ViaService = s3.ap-northeast-1.amazonaws.com`、Encryption Contextは対象Bucket ARN及び `/*` |
+| CloudWatch Logs | `Allow` | `logs:PutLogEvents` | なし |
+
+Glue、Kafka、Lambda、Kinesis Data Streamsへの権限は付与せず、Managed Policyもアタッチしない。
+
+### 4.6 暗号化設計
+
+| 暗号化対象 | 開発REGIONAL | MVP CloudFront | 新規KMS Key |
+|---|---|---|---|
+| Firehose内部バッファ | `AWS_OWNED_CMK` | `AWS_OWNED_CMK` | 不要 |
+| S3保存オブジェクト | `Ref DevWaflogKmsKeyArn` | `arn:aws:kms:ap-northeast-1:049145893238:key/4dadadae-ad29-4a8c-8e06-6416b1ac9b10` | S3/KMS設計のKeyを利用 |
+
+Firehose内部バッファ用のカスタマーマネージドKMS Key及びAliasは作成しない。S3保存時のSSE-KMSは継続する。
+
+### 4.7 CloudWatch Logs設定
+
+| 環境・用途 | Region | Log Group | Log Stream | RetentionInDays | KMS暗号化 |
+|---|---|---|---|---:|---|
+| 開発REGIONAL | `ap-northeast-1` | `/aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001` | `DestinationDelivery` | `90` | なし |
+| MVP CloudFront | `us-east-1` | `/aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` | `DestinationDelivery` | `90` | なし |
+
+CloudWatch LogsはFirehose配送エラーの調査用とする。WAFアクセスログ本体はS3で450日保持する。
+
+### 4.8 WAF Logging Configuration
+
+| 環境・Scope | Region | ResourceArn | LogDestinationConfigs | LoggingFilter | RedactedFields | 構築区分 |
+|---|---|---|---|---|---|---|
+| 本番REGIONAL | `ap-northeast-1` | `arn:aws:wafv2:ap-northeast-1:182066453934:regional/webacl/datautl-prd-gdp-webacl-001/1a66f1eb-fc18-47d7-a587-e6239b2d89fc` | `arn:aws:firehose:ap-northeast-1:182066453934:deliverystream/aws-waf-logs-prd-gdp-data-firehose-001` | 設定なし | `[]` | 既存、変更なし |
+| 開発REGIONAL | `ap-northeast-1` | `Ref DevRegionalWebAclArn` | `arn:aws:firehose:ap-northeast-1:035611741483:deliverystream/aws-waf-logs-dev-gdp-data-firehose-001` | 設定なし | `[]` | 新規 |
+| MVP REGIONAL `001` | `ap-northeast-1` | `arn:aws:wafv2:ap-northeast-1:049145893238:regional/webacl/datautl-prd-gyoumu014-webacl-001/2eb53505-89ea-4905-93f3-d4bebae6361e` | `arn:aws:firehose:ap-northeast-1:049145893238:deliverystream/aws-waf-logs-datautl-prd-gyoumu014-kinesisfirehose-001` | 設定なし | `[]` | 既存、変更なし |
+| MVP CLOUDFRONT | `us-east-1` | `arn:aws:wafv2:us-east-1:049145893238:global/webacl/datautl-prd-gyoumu014-webacl-001/723ac685-a821-4c06-bb0e-09e29eacbd8c` | `arn:aws:firehose:us-east-1:049145893238:deliverystream/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` | 設定なし | `[]` | 新規 |
+
+MVP REGIONAL Web ACL `002` は関連付け先がAIエージェント基盤であることを確認できるまで構築対象外とする。対象と判明した場合も既存REGIONAL Delivery Streamへ関連付け、2本目は作成しない。
+
+### 4.9 新規リソースのタグ設定
+
+| AWSリソース | Name | System | Env | Company | Role |
+|---|---|---|---|---|---|
+| 開発REGIONAL Firehose | `aws-waf-logs-dev-gdp-data-firehose-001` | `datautl` | `dev-gdp` | `share` | `management` |
+| 開発REGIONAL IAM Role | `datautl-dev-gdp-iam-role-firehose-001` | `datautl` | `dev-gdp` | `share` | `management` |
+| 開発REGIONAL Log Group | `/aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001` | `datautl` | `dev-gdp` | `share` | `management` |
+| MVP CloudFront Firehose | `aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` | `datautl` | `prd-gyoumu014` | `share` | `management` |
+| MVP CloudFront IAM Role | `datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001` | `datautl` | `prd-gyoumu014` | `share` | `management` |
+| MVP CloudFront Log Group | `/aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` | `datautl` | `prd-gyoumu014` | `share` | `management` |
+
+### 4.10 既存リソースの継続利用値
+
+| 環境 | リソース | 設定値 | 変更 |
+|---|---|---|---|
+| 本番 | REGIONAL Firehose | `aws-waf-logs-prd-gdp-data-firehose-001`、`ap-northeast-1`、DirectPut、5 MiB、300秒、UNCOMPRESSED | なし |
+| 本番 | REGIONAL IAM Role | `KinesisFirehoseServiceRole-aws-waf--ap-northeast-1-1770084372692` | なし。実配信エラー発生時のみKMS権限を是正 |
+| 本番 | WAFログ用S3 | `datautl-prd-gdp-apne1-s3-bucket-waflog`、KMS Key `c31050f8-c23a-4009-a34a-0f6cf669d12d`、保持450日 | なし |
+| MVP | REGIONAL Firehose | `aws-waf-logs-datautl-prd-gyoumu014-kinesisfirehose-001`、`ap-northeast-1`、DirectPut、5 MiB、300秒、UNCOMPRESSED | なし |
+| MVP | REGIONAL IAM Role | `datautl-prd-gyoumu014-iam-role-firehose-001` | なし |
+| MVP | WAFログ用S3 | `datautl-prd-gyoumu014-apne1-s3-bucket-waflog`、KMS Key `4dadadae-ad29-4a8c-8e06-6416b1ac9b10`、保持450日 | なし |
+
+## 5. 構築順序及び依存関係
+
+### 5.1 本番環境
+
+新規構築は行わない。REGIONAL Web ACL、Firehose、IAM Role及びWAFログ用S3の既存経路を継続利用する。
+
+### 5.2 開発環境
+
+1. S3/KMS Stackで `datautl-dev-gdp-apne1-s3-bucket-waflog` と `DevWaflogKmsKeyArn` を作成する。
+2. `ap-northeast-1` にCloudWatch Log Group及びLog Streamを作成する。
+3. IAM Role `datautl-dev-gdp-iam-role-firehose-001` とInline Policyを作成する。
+4. `ap-northeast-1` にDelivery Stream `aws-waf-logs-dev-gdp-data-firehose-001` を作成する。
+5. `DevRegionalWebAclArn` を受け取り、REGIONAL WAF Logging Configurationを作成する。
+
+### 5.3 MVP環境
+
+1. `us-east-1` にCloudWatch Log Group及びLog Streamを作成する。
+2. IAM Role `datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001` とInline Policyを作成する。
+3. `us-east-1` にDelivery Stream `aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001` を作成する。
+4. 既存Global Web ACLへCLOUDFRONT WAF Logging Configurationを作成する。
+5. REGIONAL Web ACL `001` の既存経路は変更しない。
+6. REGIONAL Web ACL `002` は関連付け先確認が完了するまで変更しない。
+
+## 6. 実機確認方法
+
+### 6.1 本番環境（既存REGIONAL経路）
+
+```bash
+aws sts get-caller-identity
+
+aws firehose describe-delivery-stream \
+  --delivery-stream-name aws-waf-logs-prd-gdp-data-firehose-001 \
+  --region ap-northeast-1
+
+aws wafv2 list-logging-configurations \
+  --scope REGIONAL \
+  --region ap-northeast-1
+
+aws s3api get-bucket-encryption \
+  --bucket datautl-prd-gdp-apne1-s3-bucket-waflog
+```
+
+### 6.2 開発環境（新規REGIONAL経路）
+
+```bash
+aws sts get-caller-identity
+
+aws firehose describe-delivery-stream \
+  --delivery-stream-name aws-waf-logs-dev-gdp-data-firehose-001 \
+  --region ap-northeast-1
+
+aws wafv2 list-logging-configurations \
+  --scope REGIONAL \
+  --region ap-northeast-1
+
+aws iam get-role-policy \
+  --role-name datautl-dev-gdp-iam-role-firehose-001 \
+  --policy-name datautl-dev-gdp-iam-policy-firehose-001
+
+aws logs describe-log-groups \
+  --log-group-name-prefix /aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001 \
+  --region ap-northeast-1
+
+aws logs describe-log-streams \
+  --log-group-name /aws/kinesisfirehose/aws-waf-logs-dev-gdp-data-firehose-001 \
+  --log-stream-name-prefix DestinationDelivery \
+  --region ap-northeast-1
+
+aws s3api get-bucket-encryption \
+  --bucket datautl-dev-gdp-apne1-s3-bucket-waflog
+
+aws s3api list-objects-v2 \
+  --bucket datautl-dev-gdp-apne1-s3-bucket-waflog \
+  --max-items 10
+```
+
+### 6.3 MVP環境（既存REGIONAL＋新規CloudFront経路）
+
+```bash
+aws sts get-caller-identity
+
+aws firehose describe-delivery-stream \
+  --delivery-stream-name aws-waf-logs-datautl-prd-gyoumu014-kinesisfirehose-001 \
+  --region ap-northeast-1
+
+aws firehose describe-delivery-stream \
+  --delivery-stream-name aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001 \
+  --region us-east-1
+
+aws wafv2 list-logging-configurations \
+  --scope REGIONAL \
+  --region ap-northeast-1
+
+aws wafv2 list-logging-configurations \
+  --scope CLOUDFRONT \
+  --region us-east-1
+
+aws iam get-role-policy \
+  --role-name datautl-prd-gyoumu014-iam-role-firehose-cloudfront-001 \
+  --policy-name datautl-prd-gyoumu014-iam-policy-firehose-cloudfront-001
+
+aws logs describe-log-groups \
+  --log-group-name-prefix /aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001 \
+  --region us-east-1
+
+aws logs describe-log-streams \
+  --log-group-name /aws/kinesisfirehose/aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001 \
+  --log-stream-name-prefix DestinationDelivery \
+  --region us-east-1
+
+aws s3api get-bucket-encryption \
+  --bucket datautl-prd-gyoumu014-apne1-s3-bucket-waflog
+
+aws s3api list-objects-v2 \
+  --bucket datautl-prd-gyoumu014-apne1-s3-bucket-waflog \
+  --max-items 10
+
+aws wafv2 list-resources-for-web-acl \
+  --web-acl-arn arn:aws:wafv2:ap-northeast-1:049145893238:regional/webacl/datautl-prd-gyoumu014-webacl-002/9190d831-1058-476d-82dd-dfa6bcbad077 \
+  --region ap-northeast-1
+```
+
+### 6.4 正常判定基準
+
+| 確認項目 | 正常判定 |
+|---|---|
+| Delivery Stream状態 | `DeliveryStreamStatus = ACTIVE` |
+| 入力方式 | `DeliveryStreamType = DirectPut` |
+| 新規Delivery Stream暗号化 | `DeliveryStreamEncryptionConfiguration.Status = ENABLED`、`KeyType = AWS_OWNED_CMK` |
+| 配信先 | 環境別WAFログ用S3バケットARNと一致すること |
+| Buffer | `SizeInMBs = 5`、`IntervalInSeconds = 300` |
+| 圧縮 | `CompressionFormat = UNCOMPRESSED` |
+| WAF関連付け | `LogDestinationConfigs` に対象Delivery Stream ARNが設定されていること |
+| Scope・リージョン | 開発REGIONALは `ap-northeast-1`、MVP CLOUDFRONTは `us-east-1` |
+| S3到達 | テストリクエスト後にWAFログオブジェクトが作成されること |
+| S3暗号化 | `ServerSideEncryption = aws:kms` |
+| CloudWatch Logs保持期間 | 新規Log Groupの `retentionInDays = 90` |
+| IAM Role | 対象S3、S3暗号化用KMS Key及び対象Log Stream以外への権限がないこと |
+
+### 6.5 配信試験順序
+
+1. 開発環境のREGIONAL Web ACLを通過するテストリクエストを発生させる。
+2. MVP環境のCloudFront Distributionを通過するテストリクエストを発生させる。
+3. Buffer Intervalの5分を考慮して各S3バケットへの到達を確認する。
+4. S3オブジェクトがSSE-KMSで暗号化されていることを確認する。
+5. 各CloudWatch Log Groupに配送エラーがないことを確認する。
+
+## 7. 詳細設計結論
+
+基本設計はCloudFront標準アクセスログとWAFログを別経路として定義しているが、CloudFront用Web ACLのWAFログを全環境でFirehoseへ配信することまでは規定していない。
+
+実機調査では、本番・開発環境にCloudFront Distribution及びGlobal Web ACLは存在せず、MVP環境だけにCloudFront Distribution `E31NDUOLHXYDIB` とGlobal Web ACL `datautl-prd-gyoumu014-webacl-001` が存在する。このため、CloudFront Scopeの新規FirehoseはMVPだけを構築対象とする。本番・開発のCloudFront用Firehose及び関連リソースは構築対象外とする。
+
+本番環境及びMVP環境のREGIONAL WAFログ経路は既存Firehoseを継続利用する。開発環境にはREGIONAL WAFログ経路が存在しないため、新規構築する。
+
+新規Delivery Streamの内部バッファ暗号化には `AWS_OWNED_CMK` を使用し、Firehose専用のカスタマーマネージドKMS Key及びAliasは作成しない。S3へ保存するWAFログは、各環境のWAFログ用S3 KMS Keyを使用してSSE-KMS暗号化する。
+
+MVP環境のREGIONAL Web ACL `002` は利用先を確認できるまで構築対象外とする。対象と判明した場合も既存REGIONAL Firehoseへ関連付け、Delivery Streamは追加しない。
+
+新規構築するDelivery Streamは次の2本とする。
+
+1. 開発REGIONAL：`aws-waf-logs-dev-gdp-data-firehose-001`
+2. MVP CloudFront：`aws-waf-logs-datautl-prd-gyoumu014-cf-kinesisfirehose-001`
+
+**最終判定：本番・MVPの既存REGIONAL経路は継続利用し、開発REGIONAL経路とMVP CloudFront経路だけを新規構築する。本番・開発のCloudFront経路及びFirehose専用カスタマーマネージドKMS Keyは構築しない。**
