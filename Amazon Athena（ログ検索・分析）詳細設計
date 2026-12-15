@@ -15,17 +15,14 @@ Amazon Athena（以下、Athena）の詳細設計は、「4.4 監査・ログ �
 本設計では、以下を設計条件とする。
 
 - Query実行には、WorkGroup、Glue Data Catalog、検索対象S3及びKMSへの権限が必要である。
-- Query Resultには、Athena管理領域を使用する方式Aと、利用者管理S3を使用する方式Bがある。
-- 方式Aと方式Bで、Database、Table、SQL及び通常のQuery Editor操作は変わらない。
-- 方式AのQuery Resultは24時間保持され、S3 Objectとして直接参照しない。
-- 方式Bでは、WorkGroupにS3 Output Location及び暗号化方式を設定する。
+- Query ResultにはAthena Managed Query Results（方式A）を使用する。
+- Query Resultは24時間保持され、Athena Consoleまたは`GetQueryResults`から参照する。S3 Objectとして直接参照しない。
 - Partition Projectionを使用し、日次のPartition追加及びGlue Crawler運用は行わない。
 
 設計根拠：
 
 - [CloudTrailログ用Tableの作成](https://docs.aws.amazon.com/athena/latest/ug/create-cloudtrail-table-partition-projection.html)
 - [Athena Managed Query Results](https://docs.aws.amazon.com/athena/latest/ug/managed-results.html)
-- [Query Result Locationの設定](https://docs.aws.amazon.com/athena/latest/ug/query-results-specify-location-workgroup.html)
 
 ## 2. 調査・設計対象アカウント
 
@@ -57,7 +54,7 @@ Amazon Athena（以下、Athena）の詳細設計は、「4.4 監査・ログ �
 |---|---|---|---|---|
 | Athena WorkGroup | `datautl-prd-gdp-wg`、`primary` | `datautl-dev-gdp-wg`、`primary` | `primary` | 各アカウントの既存WorkGroupを利用する |
 | Athena Engine | AUTO、実効Version 3 | AUTO、実効Version 3 | AUTO、実効Version 3 | 変更しない |
-| Query Result | Managed Query Results有効、KMS暗号化済み | Managed Query Results有効、KMS暗号化済み | 未設定 | 本番・開発は変更なし。ログアカウントは方式Aまたは方式Bを設定する |
+| Query Result | Managed Query Results有効、KMS暗号化済み | Managed Query Results有効、KMS暗号化済み | 未設定 | 本番・開発は変更なし。ログアカウントはManaged Query Resultsを設定する |
 | Data Scan上限 | 10 GiB／Query | 10 GiB／Query | 未設定 | 本番・開発の既存値は変更しない。ログアカウントには設定しない |
 | Glue Database | なし | 業務用Databaseあり、ログ分析用Databaseなし | なし | ログ検索用定義は実構築主体要確認 |
 | 検索対象S3 | WAF、S3アクセスログBucketあり | S3アクセスログBucketあり、WAFログBucketなし | CloudTrail集中Bucketあり | 既存Bucketを利用する。開発WAFは対象外 |
@@ -75,9 +72,9 @@ Amazon Athena（以下、Athena）の詳細設計は、「4.4 監査・ログ �
 | CloudWatch Metrics | 有効 | 有効 | 有効 | 有効 |
 | Enforce WorkGroup Configuration | 無効 | 無効 | 無効 | 既存値を維持 |
 | Data Scan上限 | `10737418240` bytes | `10737418240` bytes | 未設定 | 設定しない |
-| Managed Query Results | 有効 | 有効 | 無効 | 方式Aでは有効、方式Bでは無効 |
-| Managed Results KMS Key | `c31050f8-c23a-4009-a34a-0f6cf669d12d` | `09460732-c9a3-493e-a216-8d142ebf11a7` | なし | 方式Aでは4.5のKeyを使用 |
-| S3 ResultConfiguration | なし | なし | 空 | 方式Aでは設定しない。方式Bでは4.6の値を設定 |
+| Managed Query Results | 有効 | 有効 | 無効 | 有効化する |
+| Managed Results KMS Key | `c31050f8-c23a-4009-a34a-0f6cf669d12d` | `09460732-c9a3-493e-a216-8d142ebf11a7` | なし | 4.5のKeyを使用 |
+| S3 ResultConfiguration | なし | なし | 空 | 設定しない |
 | `QUERY_EXECUTIONS` System Table | 無効 | 無効 | 無効 | 無効のまま |
 
 ### 3.3 検索対象S3及びログ形式
@@ -110,14 +107,13 @@ IAM Role、CloudTrail Bucket Policy及びKMS Key PolicyはAthena検索の外部�
 
 本章は、AWSマネジメントコンソールから手動構築する前提で、画面上へ入力する設定値を示す。IaC構築は本書の前提としない。IaCを使用する場合も、設定値は本章から変更しない。
 
-### 4.1 構築前に確定する値
+### 4.1 構築前に確認する値
 
 | 値 | 手動構築時の確認・設定 | 備考 |
 |---|---|---|
-| Query Result方式 | 方式Aを初期推奨とする。S3 Objectを直接利用する要件がある場合だけ方式Bを採用する | 未確定。構築前にいずれか一方を確定する |
+| Query Result方式 | Athena Managed Query Results（方式A）を使用する | 確定 |
 | CloudTrail参照Principal | 既存の監査ログ参照Roleまたは運用Principalを確認する | 未確定。実構築主体要確認 |
 | Query Result用KMS Key | 既存Key `47e55b65-6537-4fe7-b785-91f290cd19a7` のPolicyへ必要な許可を追加できることを確認する | 実構築主体要確認 |
-| S3 Result Bucket | 方式Bの場合だけ `datautl-prd-log-apne1-s3-bucket-athenaresult` を作成する | 方式Aでは不要 |
 
 手動構築時にParameter名、論理IDまたはStack Output名を入力しない。ARNは先行リソースの構築完了後に実値を確認して設定する。
 
@@ -127,21 +123,19 @@ IAM Role、CloudTrail Bucket Policy及びKMS Key PolicyはAthena検索の外部�
 
 | Account | AWSリソース | リソース名 | 構築区分 | 備考 |
 |---:|---|---|---|---|
-| `079604065232` | Athena WorkGroup | `primary` | 既存設定変更 | 採用したQuery Result方式に必要な項目だけを手動設定する |
-| `079604065232` | S3 Bucket | `datautl-prd-log-apne1-s3-bucket-athenaresult` | 方式Bの場合のみ新規 | 方式Aでは構築しない |
-| `079604065232` | S3 Bucket Policy | 上記Result BucketのPolicy | 方式Bの場合のみ新規 | 4.6.2の設定値を使用する |
+| `079604065232` | Athena WorkGroup | `primary` | 既存設定変更 | Managed Query Results及びKMS Keyだけを手動設定する |
 
 本番GDPの既存WorkGroup `datautl-prd-gdp-wg` 及び開発GDPの既存WorkGroup `datautl-dev-gdp-wg` は設定変更を行わず、継続利用する。
 
 #### 4.2.2 関連リソース
 
-Athenaからのログ検索に必要となるが、本設計では新規構築対象と確定しない。4.7～4.10に推奨値及び必要権限を示し、実構築主体を確認する。
+Athenaからのログ検索に必要となるが、本設計では新規構築対象と確定しない。4.6～4.9に推奨値及び必要権限を示し、実構築主体を確認する。
 
 | Account | AWSリソース | 推奨名・対象 | 構築区分 | 備考 |
 |---:|---|---|---|---|
-| `182066453934` | Glue Database／Table | `datautl_prd_gdp_log_analysis`、`waf_logs`、`s3_access_logs` | 実構築主体要確認 | Athena検索に必要な定義値を4.7及び4.8に記載する |
+| `182066453934` | Glue Database／Table | `datautl_prd_gdp_log_analysis`、`waf_logs`、`s3_access_logs` | 実構築主体要確認 | Athena検索に必要な定義値を4.6及び4.7に記載する |
 | `035611741483` | Glue Database／Table | `datautl_dev_gdp_log_analysis`、`s3_access_logs` | 実構築主体要確認 | 推奨名。既存の業務用Databaseとは分離し、実際の名称を構築前に確認する |
-| `079604065232` | Glue Database／Table | `datautl_prd_log_analysis`、`cloudtrail_logs` | 実構築主体要確認 | Athena検索に必要な定義値及びDDLを4.7、4.8、付録Aに記載する |
+| `079604065232` | Glue Database／Table | `datautl_prd_log_analysis`、`cloudtrail_logs` | 実構築主体要確認 | Athena検索に必要な定義値及びDDLを4.6、4.7、付録Aに記載する |
 | `079604065232` | IAM Role／Policy | Athena検索を実行する既存または新規Principal | 実構築主体要確認 | 本書ではRole名、Trust Policy及び新規作成を確定しない |
 | `079604065232` | CloudTrail Bucket Policy | 既存集中ログBucket Policy | 実構築主体要確認 | 採用Principalへの許可追加可否を確認する |
 | `079604065232` | KMS Key／Key Policy | 既存Key `47e55b65-6537-4fe7-b785-91f290cd19a7` | 実構築主体要確認 | 既存Keyの流用及びPolicy変更可否を確認する |
@@ -160,7 +154,7 @@ CloudFront Distributionが存在しないため、`cloudfront_logs` Tableは構�
 | Per-query data usage control | `10 GiB` | `10 GiB` | `10737418240` bytes。既存値を変更しない |
 | CloudWatch metrics | 有効 | 有効 | 既存値 |
 
-両WorkGroupは設定変更を行わない。4.7及び4.8のCatalog定義が別途利用可能になった後に検索を実施する。開発GDPではWAFログBucketが存在しないため、S3アクセスログだけを対象とする。
+両WorkGroupは設定変更を行わない。4.6及び4.7のCatalog定義が別途利用可能になった後に検索を実施する。開発GDPではWAFログBucketが存在しないため、S3アクセスログだけを対象とする。
 
 ### 4.4 ログアカウントWorkGroup共通設定
 
@@ -176,15 +170,15 @@ CloudFront Distributionが存在しないため、`cloudfront_logs` Tableは構�
 | Requester pays | Requester pays | 無効 | 既存値を継続 |
 | System table | `QUERY_EXECUTIONS` | 無効 | Athena API操作はCloudTrailで検索する |
 
-上記共通設定に加えて、4.5の方式Aまたは4.6の方式Bのどちらか一方を設定する。
+上記共通設定に加えて、4.5のManaged Query Resultsを設定する。
 
-### 4.5 方式A：Managed Query Results（推奨）
+### 4.5 Managed Query Results（確定方式）
 
-方式Aは、コンソール中心の監査・障害調査を想定した初期推奨方式とする。
+Query Result方式は、追加のS3 Bucketを必要としないAthena Managed Query Resultsで確定する。
 
 | 設定画面 | 入力項目 | 手動構築時の設定値 | 備考 |
 |---|---|---|---|
-| Query result | Result management | `Managed by Athena` | 方式Aを採用する場合 |
+| Query result | Result management | `Managed by Athena` | 確定値 |
 | Query result | Encryption | Customer managed KMS Key | 暗号化を必須とする |
 | Query result | KMS Key | `arn:aws:kms:ap-northeast-1:079604065232:key/47e55b65-6537-4fe7-b785-91f290cd19a7` | 4.1の確認結果に従う |
 | Query result | S3 Output Location | 設定しない | Managed Resultsを使用するため不要 |
@@ -192,34 +186,7 @@ CloudFront Distributionが存在しないため、`cloudfront_logs` Tableは構�
 
 KMS Key PolicyにはAthena managed results用Service Principal `encryption.athena.amazonaws.com` と採用Principalに、`kms:Decrypt`、`kms:GenerateDataKey`、`kms:DescribeKey`を許可する。Service Principal側は`aws:SourceAccount=079604065232`、`aws:SourceArn=arn:aws:athena:ap-northeast-1:079604065232:workgroup/primary`及び同WorkGroupのEncryption Contextで限定する。既存Keyへ追加できない場合はAthena Query Result専用KMS Keyを候補とし、作成要否及び実構築主体を確認する。
 
-### 4.6 方式B：Customer managed S3 Query Result
-
-方式Bは、Query ResultをS3 Objectとして外部処理から直接参照する場合、または24時間を超える保持要件がある場合に採用する。保持要件が別途定められていない場合の初期値は1日とし、長期保持要件がある場合はLifecycleの日数を当該要件へ変更する。
-
-#### 4.6.1 WorkGroup設定
-
-| 設定画面 | 入力項目 | 手動構築時の設定値 | 備考 |
-|---|---|---|---|
-| Query result | Result management | Customer managed S3 | 方式Bを採用する場合 |
-| Query result | S3 Output Location | `s3://datautl-prd-log-apne1-s3-bucket-athenaresult/results/` | 方式B用Bucket |
-| Query result | Expected Bucket Owner | `079604065232` | ログアカウントID |
-| Query result | Encryption | `SSE-KMS` | 暗号化を必須とする |
-| Query result | KMS Key | `arn:aws:kms:ap-northeast-1:079604065232:key/47e55b65-6537-4fe7-b785-91f290cd19a7` | 4.1の確認結果に従う |
-
-#### 4.6.2 Query Result Bucket設定
-
-| 設定画面 | 入力項目 | 手動構築時の設定値 | 備考 |
-|---|---|---|---|
-| S3作成 | Bucket name／Region | `datautl-prd-log-apne1-s3-bucket-athenaresult`／`ap-northeast-1` | 方式Bの場合だけ作成 |
-| Object Ownership | Ownership | `Bucket owner enforced` | ACLは使用しない |
-| Block Public Access | 4項目 | すべて有効 | Public Accessを許可しない |
-| Versioning | Bucket Versioning | 有効 | S3標準方針に合わせる |
-| Default encryption | Encryption／KMS | SSE-KMS／Key `47e55b65-6537-4fe7-b785-91f290cd19a7` | 4.1の確認結果に従う |
-| Lifecycle | Current／Noncurrent expiration | `1 day`／`1 day` | 長期保持要件がある場合は変更 |
-| Bucket Policy | Transport security | TLS 1.2未満をDeny | 新規Bucket Policyへ設定 |
-| Bucket Policy | Encryption restriction | SSE-CをDenyし、指定CMK以外の暗号化による`PutObject`をDeny | SSE-KMS強制の記載とPolicy実装を一致させる |
-
-### 4.7 Glue Database設定
+### 4.6 Glue Database設定
 
 本節はAthenaから必要となるDatabase定義の推奨値を示す。Glueは本設計の構築対象と確定せず、実構築主体を確認する。
 
@@ -231,11 +198,11 @@ KMS Key PolicyにはAthena managed results用Service Principal `encryption.athen
 
 Glue Crawlerは使用しない。External TableはDDLで定義し、Partition Projectionを使用する。IaCを採用する場合も同じTable定義を使用する。
 
-### 4.8 Glue External Table設定
+### 4.7 Glue External Table設定
 
 本節はAthenaから必要となるTable定義の推奨値を示す。Glue Tableの実構築主体を確認し、本設計値を引き渡す。
 
-#### 4.8.1 CloudTrail Table
+#### 4.7.1 CloudTrail Table
 
 | 項目 | 設計値 |
 |---|---|
@@ -251,7 +218,7 @@ Glue Crawlerは使用しない。External TableはDDLで定義し、Partition Pr
 
 `account_id`、`region`、`log_date`をSQLの必須条件とする。推奨DDLは付録Aに記載する。
 
-#### 4.8.2 WAF Table
+#### 4.7.2 WAF Table
 
 | 項目 | 設計値 |
 |---|---|
@@ -263,7 +230,7 @@ Glue Crawlerは使用しない。External TableはDDLで定義し、Partition Pr
 | Storage template | `s3://datautl-prd-gdp-apne1-s3-bucket-waflog/${year}/${month}/${day}/${hour}/` |
 | 主な検索列 | `timestamp`、`action`、`terminatingruleid`、`httprequest.clientip`、`httprequest.uri` |
 
-#### 4.8.3 S3アクセスログTable
+#### 4.7.3 S3アクセスログTable
 
 | 項目 | 設計値 |
 |---|---|
@@ -279,15 +246,15 @@ Glue Crawlerは使用しない。External TableはDDLで定義し、Partition Pr
 
 Table列及びRegexはAWS公式のS3 Server Access Log用DDLを基準とする。Source及び日付PartitionをSQLの必須条件とする。
 
-#### 4.8.4 CloudFront Table
+#### 4.7.4 CloudFront Table
 
 本番GDPにCloudFront Distributionが存在しないため、`cloudfront_logs` は構築しない。将来追加する場合は、実際の保存先、形式及びPrefixを確認後、`datautl_prd_gdp_log_analysis` に追加する。
 
-### 4.9 外部権限要件
+### 4.8 外部権限要件
 
 本節はAthenaから必要となる最小権限のインターフェースを示す。IAM Role／Policy自体の名称、Trust Policy、新規作成有無及び実構築主体は本書では確定しない。
 
-#### 4.9.1 必要権限の範囲
+#### 4.8.1 必要権限の範囲
 
 | 権限対象 | Action | Resource／Condition |
 |---|---|---|
@@ -298,32 +265,22 @@ Table列及びRegexはAWS公式のS3 Server Access Log用DDLを基準とする�
 | CloudTrail Object | `s3:GetObject` | `arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-cloudtrail/AWSLogs/o-jjrd939pt4/*` |
 | CloudTrail KMS | `kms:Decrypt`、`kms:DescribeKey` | Key `47e55b65-6537-4fe7-b785-91f290cd19a7`、S3経由に限定 |
 | Query Result KMS | `kms:Decrypt`、`kms:GenerateDataKey`、`kms:DescribeKey` | 同Key、Athena利用に限定 |
-| 方式B Result Bucket | `s3:GetBucketLocation`、`s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:AbortMultipartUpload` | 方式Bの場合だけResult Bucket及び`results/*`に限定 |
 
-Trail変更、Glue Table変更、CloudTrail Object削除、Result Bucket以外へのS3書込み権限は付与しない。
+Trail変更、Glue Table変更、CloudTrail Object削除及びS3書込み権限は付与しない。
 
-### 4.10 Bucket Policy及びKMS Key Policy
+### 4.9 Bucket Policy及びKMS Key Policy
 
-CloudTrail Bucket及び既存KMS Keyは既存の集中ログ基盤で使用しているため、既存Policyへの許可追加可否及び実構築主体を確認する。方式Bで新規作成するResult BucketのBucket Policyは本設計値に従って設定する。
+CloudTrail Bucket及び既存KMS Keyは既存の集中ログ基盤で使用しているため、既存Policyへの許可追加可否及び実構築主体を確認する。
 
 | Policy | 設定対象 | 設計値 |
 |---|---|---|
 | CloudTrail Bucket Policy | CloudTrail Bucket | 採用PrincipalにOrganization CloudTrail Prefixの`ListBucket`／`GetObject`を許可できること。共有SSO Roleの明示的Denyは変更しない |
 | CloudTrail KMS Key Policy | Key `47e55b65-6537-4fe7-b785-91f290cd19a7` | 採用PrincipalにS3経由の`Decrypt`を許可できること |
-| 方式A KMS Key Policy | 同Key | `encryption.athena.amazonaws.com`及び採用Principalに`Decrypt`、`GenerateDataKey`、`DescribeKey`を許可する。Service Principalはログアカウント、`primary`のSource ARN及びEncryption Contextで限定する |
-| 方式B Result Bucket Policy | Result Bucket | Athena実行Principalに`results/`配下のRead／Writeを許可し、非TLS、TLS 1.2未満、SSE-C及び指定CMK以外の暗号化をDenyする |
+| Managed Query Results KMS Key Policy | 同Key | `encryption.athena.amazonaws.com`及び採用Principalに`Decrypt`、`GenerateDataKey`、`DescribeKey`を許可する。Service Principalはログアカウント、`primary`のSource ARN及びEncryption Contextで限定する |
 
 既存CloudTrail Bucket Policyに適用される明示的Denyがある場合、Allow追加だけではアクセスできない。既存Policy全文を確認し、DenyがAthena実行Principalにも適用される場合は、既存ログ基盤のセキュリティ方針に従って例外条件または別Principalの採用可否を判断する。
 
-### 4.11 新規リソースのタグ設定
-
-| AWSリソース | `Name` | `System` | `Env` | `Company` | `Role` |
-|---|---|---|---|---|---|
-| 方式B Result Bucket | `datautl-prd-log-apne1-s3-bucket-athenaresult` | `datautl` | `prd-log` | `share` | `management` |
-
-タグはプロジェクトの既存命名・タグ規則に合わせて設定する。
-
-### 4.12 既存リソースの継続利用値
+### 4.10 既存リソースの継続利用値
 
 | Account | リソース | 設定値 | 変更 |
 |---:|---|---|---|
@@ -331,7 +288,7 @@ CloudTrail Bucket及び既存KMS Keyは既存の集中ログ基盤で使用し�
 | `182066453934` | WAF／S3アクセスログBucket | 既存Bucket、450日保持 | なし |
 | `035611741483` | Athena WorkGroup | `datautl-dev-gdp-wg`、Engine v3、Managed Results、10 GiB上限 | なし |
 | `035611741483` | S3アクセスログBucket | `datautl-dev-gdp-apne1-s3-bucket-accesslog` | なし |
-| `079604065232` | Athena WorkGroup | `primary`、Engine v3 | WorkGroupを流用し、採用したResult設定だけ追加 |
+| `079604065232` | Athena WorkGroup | `primary`、Engine v3 | WorkGroupを流用し、Managed Query Results及びKMS Keyだけ追加 |
 | `079604065232` | CloudTrail Bucket | 既存Bucket、SSE-KMS、450日保持 | ログ配送・Lifecycleは変更しない |
 | `841162687537` | Organization Trail | `datautl-prd-log-cloudtrail-001` | 変更なし |
 
@@ -340,9 +297,9 @@ CloudTrail Bucket及び既存KMS Keyは既存の集中ログ基盤で使用し�
 ### 5.1 関連リソースの事前確認
 
 1. 4.2.2の関連リソースについて実構築主体を確認する。
-2. Glue Database／Tableが4.7及び4.8の定義で利用可能であることを確認する。
-3. CloudTrail Objectを参照できるPrincipalを確認する。既存Principalを利用できない場合は、4.9の必要権限を実構築主体へ連携する。
-4. 既存CloudTrail Bucket Policy及びKMS Key Policyへの許可追加が必要な場合は、4.10の必要権限を実構築主体へ連携する。
+2. Glue Database／Tableが4.6及び4.7の定義で利用可能であることを確認する。
+3. CloudTrail Objectを参照できるPrincipalを確認する。既存Principalを利用できない場合は、4.8の必要権限を実構築主体へ連携する。
+4. 既存CloudTrail Bucket Policy及びKMS Key Policyへの許可追加が必要な場合は、4.9の必要権限を実構築主体へ連携する。
 5. 関連リソースの準備完了後に、Athenaの手動設定を開始する。
 
 ### 5.2 本番GDPログ検索
@@ -363,25 +320,17 @@ CloudTrail Bucket及び既存KMS Keyは既存の集中ログ基盤で使用し�
 
 1. ログアカウント `079604065232` の `ap-northeast-1` へログインする。
 2. `datautl_prd_log_analysis.cloudtrail_logs`及びCloudTrail参照権限を利用できることを確認する。
-3. 既存WorkGroup `primary` の既存設定を確認し、採用したQuery Result方式に必要な項目以外は変更しない。
-4. Query Result方式に応じて5.5または5.6を実施する。
+3. 既存WorkGroup `primary` の既存設定を確認し、Managed Query Results及びKMS Key以外は変更しない。
+4. 5.5を実施する。
 
-### 5.5 方式A
+### 5.5 Managed Query Results設定
 
 1. `primary` のManaged Query Resultsを有効化する。
 2. Customer managed KMS Keyに既存Key `47e55b65-6537-4fe7-b785-91f290cd19a7` を指定する。
 3. Key Policyに必要な許可が設定済みであることを確認する。
 4. CloudTrail検索SQL及びAthena API操作検索SQLを実行し、ConsoleでResultを確認する。
 
-### 5.6 方式B
-
-1. Result Bucketを4.6.2の値で作成する。
-2. Result Bucket Policyを設定する。
-3. KMS Key Policyに必要な許可が設定済みであることを確認する。
-4. `primary` にS3 Output Location、SSE-KMS及びExpected Bucket Ownerを設定する。
-5. 検索SQLを実行し、ConsoleのResult LocationとS3 `results/` 配下のCSV及びmetadataを確認する。
-
-Athena構築は手動を標準とする。関連するIAM／Policy、Glue Database／Table及びKMS許可の準備完了後にWorkGroupを設定する。方式BではResult BucketをWorkGroupのOutput Location設定より先に作成する。
+Athena構築は手動を標準とする。関連するIAM／Policy、Glue Database／Table及びKMS許可の準備完了後にWorkGroupを設定する。Query Result用S3 Bucketは作成しない。
 
 ## 6. 実機確認方法
 
@@ -416,14 +365,6 @@ aws s3api get-bucket-policy --bucket datautl-prd-log-apne1-s3-bucket-cloudtrail
 aws kms get-key-policy --key-id 47e55b65-6537-4fe7-b785-91f290cd19a7 --policy-name default --region ap-northeast-1
 ```
 
-方式Bの場合だけ以下も確認する。
-
-```bash
-aws s3api get-bucket-encryption --bucket datautl-prd-log-apne1-s3-bucket-athenaresult
-aws s3api get-bucket-lifecycle-configuration --bucket datautl-prd-log-apne1-s3-bucket-athenaresult
-aws s3api get-public-access-block --bucket datautl-prd-log-apne1-s3-bucket-athenaresult
-```
-
 ### 6.4 正常判定基準
 
 | No. | 確認項目 | 正常判定 |
@@ -435,9 +376,8 @@ aws s3api get-public-access-block --bucket datautl-prd-log-apne1-s3-bucket-athen
 | 5 | CloudTrail検索 | `account_id`、`region`、`log_date`を指定して検索できる |
 | 6 | Athena API操作 | `eventsource='athena.amazonaws.com'`で検索できる |
 | 7 | Partition Projection | Partition追加なしで当日ログを検索できる |
-| 8 | 方式A Result | Console／`GetQueryResults`で確認できる |
-| 9 | 方式B Result | 指定S3 PrefixへCSV及びmetadataが出力され、SSE-KMS暗号化される |
-| 10 | 権限制限 | Trail変更、ログ削除及び不要なS3書込み権限がない |
+| 8 | Query Result | Athena Console／`GetQueryResults`で確認でき、24時間保持される |
+| 9 | 権限制限 | Trail変更、ログ削除及びS3書込み権限がない |
 
 ### 6.5 検索試験順序
 
@@ -447,41 +387,30 @@ aws s3api get-public-access-block --bucket datautl-prd-log-apne1-s3-bucket-athen
 4. S3アクセスログをSource Bucket、日付、Requesterで検索する。
 5. 開発GDPのS3アクセスログを開発用WorkGroupから同じ条件で検索する。
 6. Query execution ID、Data scanned及びResultを確認する。
-7. 方式AではConsole、方式BではConsole及びS3でResultを確認する。
+7. Athena ConsoleでResultを確認する。
 
 ## 7. Athena利用手順書との関係
 
-利用手順書の通常操作は方式A／Bで共通とし、Query Resultの確認だけを分岐する。
-
-| 操作 | 方式A | 方式B |
-|---|---|---|
-| Account／WorkGroup選択 | 同一 | 同一 |
-| Database／Table選択 | 同一 | 同一 |
-| SQLの置換・実行 | 同一 | 同一 |
-| Query status／Data scanned確認 | 同一 | 同一 |
-| Result確認 | Athena Console／`GetQueryResults` | Athena Console／`GetQueryResults`／S3 |
-| Result location | Athena managed | `s3://datautl-prd-log-apne1-s3-bucket-athenaresult/results/` |
-| 保持 | 24時間 | S3 Lifecycleに従い1日 |
-| S3 Object直接参照 | 不可 | 可 |
+利用手順書では、Account／WorkGroup及びDatabase／Tableを選択し、SQLを実行後、Athena ConsoleでQuery status、Data scanned、Query execution ID及びResultを確認する。Query ResultはAthena Managed領域に24時間保持される。S3 Objectとして直接参照する手順及びQuery Result用S3 Bucketの操作は行わない。
 
 ## 8. 詳細設計結論
 
 基本設計及び実機調査結果に基づき、Athena WorkGroupは新規作成せず、既存WorkGroupを利用する。本番GDPのWAF及びS3アクセスログは `datautl-prd-gdp-wg`、開発GDPのS3アクセスログは `datautl-dev-gdp-wg`、集中CloudTrail及びAthena API操作ログはログアカウントの `primary` から検索する。
 
-実機調査では、本番GDP及びログアカウントにGlue Databaseがなく、開発GDPにもログ分析用Databaseがない。ログアカウントの `primary` にはQuery Result設定がなく、直近10件のQuery履歴は0件であった。Athena側では、既存 `primary` の共有設定を維持し、方式Aまたは方式BのResult設定だけを追加する。Glue Database／External Tableは検索に必要な関連リソースとして推奨値を定義し、実構築主体を確認する。
+実機調査では、本番GDP及びログアカウントにGlue Databaseがなく、開発GDPにもログ分析用Databaseがない。ログアカウントの `primary` にはQuery Result設定がなく、直近10件のQuery履歴は0件であった。Athena側では、既存 `primary` の共有設定を維持し、Managed Query Results及びKMS Keyだけを追加する。Glue Database／External Tableは検索に必要な関連リソースとして推奨値を定義し、実構築主体を確認する。
 
-Query Resultは、追加S3 Bucketが不要な方式Aを初期推奨とする。S3 Objectとして直接参照する要件、または24時間を超える保持要件がある場合は方式Bを採用し、Lifecycleは保持要件に合わせる。両方式で検索SQL及び通常操作は変わらず、結果の保存場所、保持及び確認方法だけが異なる。
+Query ResultはAthena Managed Query Resultsで確定する。追加のS3 Bucket、S3 Output Location及びLifecycleは設計・構築しない。Resultは24時間保持され、Athena Consoleまたは`GetQueryResults`から確認する。
 
 CloudTrailログはログアカウント内で検索し、GDPアカウントへ集中Bucketの直接参照権限を追加しない。現在の共有SSO Roleは明示的DenyによりObjectを読めないため、構築前に実際に利用可能なPrincipalを確定する。IAM名による調査で明確な候補Roleは確認できなかったが、この結果だけでRole新設要否は判断しない。既存Principalを利用できない場合は、本書の推奨権限を実構築主体へ連携する。
 
 本設計の構築対象は次のとおりとする。
 
-1. ログアカウント：既存 `primary` のQuery Result設定
-2. 方式B選択時のみ：`datautl-prd-log-apne1-s3-bucket-athenaresult`及び同Bucket Policy
+1. ログアカウント：既存 `primary` のManaged Query Results設定
+2. ログアカウント：Managed Query Results用KMS Keyの指定
 
 Glue Database／Table、監査ログ参照Role、CloudTrail Bucket Policy及びKMS Key／Key Policyは関連リソースとして設計値を示すが、本設計では新規構築対象と確定せず、実構築主体を確認する。
 
-**最終判定：既存WorkGroupを継続利用し、Athena側ではログアカウント`primary`に採用したQuery Result設定だけを追加する。方式A／Bの確定、CloudTrail参照Principalの確定及び既存Bucket／KMS Policyの確認が完了するまでは構築着手不可とする。Glue、IAM及び既存KMS／Policyは実構築主体を確認する。**
+**最終判定：既存WorkGroupを継続利用し、Athena側ではログアカウント`primary`にManaged Query Results及びKMS Keyだけを追加する。CloudTrail参照Principalの確定及び既存Bucket／KMS Policyの確認が完了するまでは構築着手不可とする。Glue、IAM及び既存KMS／Policyは実構築主体を確認する。**
 
 ## 9. 構築着手判定及び未決事項
 
@@ -489,11 +418,11 @@ Glue Database／Table、監査ログ参照Role、CloudTrail Bucket Policy及びK
 
 | No. | 確認項目 | 現在の状態 | 構築着手条件 |
 |---:|---|---|---|
-| 1 | Query Result方式 | 未確定 | 方式Aまたは方式Bのいずれか一方を確定する |
+| 1 | Query Result方式 | Athena Managed Query Resultsで確定 | `primary`にManaged Query Results及びKMS Keyだけを設定する |
 | 2 | `primary`変更内容 | Result設定のみを本設計対象とする | Engine、Metrics、Override、Data usage control等を変更しないことを確認する |
 | 3 | CloudTrail参照Principal | 現在の共有SSO Roleは明示的Deny | 実際に使用する既存Principalまたは新規Roleの可否を確定する |
 | 4 | CloudTrail Bucket Policy | Policy全文未取得 | 明示的Denyの適用範囲を確認し、採用Principalで`GetObject`可能なことを確認する |
-| 5 | KMS Key Policy | Policy全文未取得 | 採用Principal及び方式Aの場合はAthena Service Principalの利用可否を確認する |
+| 5 | KMS Key Policy | Policy全文未取得 | 採用Principal及びAthena Service Principalの利用可否を確認する |
 | 6 | Glue Database／Table | 本番・ログは対象Databaseなし。開発は業務用Databaseのみ | 実構築主体を確認し、付録DDLを適用できる状態にする |
 | 7 | CloudTrail DDL | 設計済み、実ログ検索未試験 | `SELECT ... LIMIT`が成功し、対象日付のレコードを取得できることを確認する |
 | 8 | WAF DDL | 設計済み。Object一覧は確認済みだが、`HeadObject`／取得は403で本文未確認 | 実ファイルが1レコード1 JSONとして読めることを確認する |
@@ -697,68 +626,3 @@ LIMIT 10;
 
 開発Bucketでは`035611741483/ap-northeast-1/<source-bucket>/YYYY/MM/DD/`配下だけを対象とする。Bucket直下に存在する旧形式Prefixは、このTableでは検索しない。
 
-## 付録D. 方式B Query Result Bucket Policy
-
-本Policyは方式Bを採用した場合だけ、新規Query Result Bucketへ設定する。Athena実行Principalに対するS3許可は、確定したPrincipalのIAM Policyで`results/*`に限定して付与する。本Policyは通信及び暗号化条件を強制する。
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "DenyInsecureTransport",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:*",
-      "Resource": [
-        "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult",
-        "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult/*"
-      ],
-      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
-    },
-    {
-      "Sid": "DenyTLSBelow12",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:*",
-      "Resource": [
-        "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult",
-        "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult/*"
-      ],
-      "Condition": {"NumericLessThan": {"s3:TlsVersion": "1.2"}}
-    },
-    {
-      "Sid": "DenySSEC",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:PutObject",
-      "Resource": "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult/*",
-      "Condition": {
-        "Null": {"s3:x-amz-server-side-encryption-customer-algorithm": "false"}
-      }
-    },
-    {
-      "Sid": "DenyPutWithoutKMSKey",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:PutObject",
-      "Resource": "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult/*",
-      "Condition": {
-        "Null": {"s3:x-amz-server-side-encryption-aws-kms-key-id": "true"}
-      }
-    },
-    {
-      "Sid": "DenyIncorrectKMSKey",
-      "Effect": "Deny",
-      "Principal": "*",
-      "Action": "s3:PutObject",
-      "Resource": "arn:aws:s3:::datautl-prd-log-apne1-s3-bucket-athenaresult/*",
-      "Condition": {
-        "ArnNotEquals": {
-          "s3:x-amz-server-side-encryption-aws-kms-key-id": "arn:aws:kms:ap-northeast-1:079604065232:key/47e55b65-6537-4fe7-b785-91f290cd19a7"
-        }
-      }
-    }
-  ]
-}
-```
